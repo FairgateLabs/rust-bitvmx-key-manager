@@ -44,7 +44,7 @@ sha2 = "0.11.0"
 hkdf = "0.13.0"
 base64 = "0.23.1"
 rust-bitvmx-storage-backend = { git = "https://github.com/FairgateLabs/rust-bitvmx-storage-backend.git", tag = "v0.8.11" }
-bitvmx-settings = { git = "https://github.com/FairgateLabs/rust-bitvmx-settings.git", tag = "v0.8.11" }
+bitvmx-settings = { git = "https://github.com/FairgateLabs/rust-bitvmx-settings.git", tag = "v0.8.9" }
 musig2 = { version = "0.4.1", features = ["serde", "rand"] }
 strum = { version = "0.28.0", features = ["derive"] }
 xyzpub = "0.3.0"

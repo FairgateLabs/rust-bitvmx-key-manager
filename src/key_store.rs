@@ -38,9 +38,45 @@ pub struct WinternitzKeyRecord {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 struct OtsUsageRecord {
-    canonical_value: Vec<u8>,
-    bit_length: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    canonical_value: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bit_length: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     lamport_type: Option<LamportType>,
+}
+
+impl OtsUsageRecord {
+    fn winternitz(canonical_value: &[u8]) -> Self {
+        Self {
+            canonical_value: Some(canonical_value.to_vec()),
+            bit_length: Some(canonical_value.len().saturating_mul(8)),
+            lamport_type: None,
+        }
+    }
+
+    fn lamport(canonical_value: &[u8], bit_length: usize, key_type: LamportType) -> Self {
+        Self {
+            canonical_value: Some(canonical_value.to_vec()),
+            bit_length: Some(bit_length),
+            lamport_type: Some(key_type),
+        }
+    }
+
+    fn purged() -> Self {
+        Self {
+            canonical_value: None,
+            bit_length: None,
+            lamport_type: None,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum ImportedLamportUsage {
+    Unused,
+    Retained(OtsUsageRecord),
+    Purged,
 }
 
 pub struct KeyStore {
@@ -372,11 +408,7 @@ impl KeyStore {
         transaction_id: Option<Uuid>,
     ) -> Result<(), KeyManagerError> {
         let usage_key = Self::winternitz_usage_key(index)?;
-        let requested = OtsUsageRecord {
-            canonical_value: message.to_vec(),
-            bit_length: message.len().saturating_mul(8),
-            lamport_type: None,
-        };
+        let requested = OtsUsageRecord::winternitz(message);
 
         if let Some(stored) = self
             .store
@@ -390,6 +422,25 @@ impl KeyStore {
         }
 
         self.store.set(usage_key, requested, transaction_id)?;
+        Ok(())
+    }
+
+    pub fn purge_winternitz_signed_value(
+        &self,
+        index: u32,
+        transaction_id: Option<Uuid>,
+    ) -> Result<(), KeyManagerError> {
+        let usage_key = Self::winternitz_usage_key(index)?;
+        if self
+            .store
+            .get::<OtsUsageRecord>(&usage_key, transaction_id)?
+            .is_none()
+        {
+            return Err(KeyManagerError::WinternitzUsageNotFound(index));
+        }
+
+        self.store
+            .set(usage_key, OtsUsageRecord::purged(), transaction_id)?;
         Ok(())
     }
 
@@ -482,14 +533,15 @@ impl KeyStore {
 
     fn format_used_lamport_storage_value(
         private_key: &LamportPrivateKey,
-        usage: &OtsUsageRecord,
+        canonical_value: &[u8],
+        bit_length: usize,
     ) -> String {
         format!(
             "{}:{}:true:{}:{}",
             Self::LAMPORT,
             general_purpose::STANDARD.encode(private_key.to_bytes()),
-            usage.bit_length,
-            general_purpose::STANDARD.encode(&usage.canonical_value),
+            bit_length,
+            general_purpose::STANDARD.encode(canonical_value),
         )
     }
 
@@ -514,7 +566,7 @@ impl KeyStore {
         &self,
         public_key: &K,
         transaction_id: Option<Uuid>,
-    ) -> Result<Option<(LamportPrivateKey, Option<OtsUsageRecord>)>, KeyManagerError> {
+    ) -> Result<Option<(LamportPrivateKey, ImportedLamportUsage)>, KeyManagerError> {
         let pubk = Self::format_lamport_storage_key(public_key)?;
         let privk: Option<Zeroizing<String>> = self
             .store
@@ -531,7 +583,7 @@ impl KeyStore {
 
         let used = match (parts.len(), parts[2]) {
             (3, "false") => false,
-            (5, "true") => true,
+            (3, "true") | (5, "true") => true,
             _ => return Err(KeyManagerError::InvalidLamportPrivateKey),
         };
         let expected_bit_length = public_key.message_bit_length()?;
@@ -549,25 +601,29 @@ impl KeyStore {
             private_key.mark_spent();
         }
 
-        let usage = if used {
-            let bit_length = parts[3]
-                .parse::<usize>()
-                .map_err(|_| KeyManagerError::InvalidLamportPrivateKey)?;
-            let canonical_value = general_purpose::STANDARD
-                .decode(parts[4].as_bytes())
-                .map_err(|_| KeyManagerError::InvalidLamportPrivateKey)?;
-            if bit_length != expected_bit_length || canonical_value.len() != bit_length.div_ceil(8)
-            {
-                return Err(KeyManagerError::InvalidLamportPrivateKey);
-            }
+        let usage = match (parts.len(), parts[2]) {
+            (3, "false") => ImportedLamportUsage::Unused,
+            (3, "true") => ImportedLamportUsage::Purged,
+            (5, "true") => {
+                let bit_length = parts[3]
+                    .parse::<usize>()
+                    .map_err(|_| KeyManagerError::InvalidLamportPrivateKey)?;
+                let canonical_value = general_purpose::STANDARD
+                    .decode(parts[4].as_bytes())
+                    .map_err(|_| KeyManagerError::InvalidLamportPrivateKey)?;
+                if bit_length != expected_bit_length
+                    || canonical_value.len() != bit_length.div_ceil(8)
+                {
+                    return Err(KeyManagerError::InvalidLamportPrivateKey);
+                }
 
-            Some(OtsUsageRecord {
-                canonical_value,
-                bit_length,
-                lamport_type: Some(public_key.hash_type()),
-            })
-        } else {
-            None
+                ImportedLamportUsage::Retained(OtsUsageRecord::lamport(
+                    &canonical_value,
+                    bit_length,
+                    public_key.hash_type(),
+                ))
+            }
+            _ => return Err(KeyManagerError::InvalidLamportPrivateKey),
         };
 
         Ok(Some((private_key, usage)))
@@ -592,11 +648,7 @@ impl KeyStore {
         transaction_id: Option<Uuid>,
     ) -> Result<(), KeyManagerError> {
         let usage_key = Self::lamport_usage_key(index)?;
-        let requested = OtsUsageRecord {
-            canonical_value: canonical_value.to_vec(),
-            bit_length,
-            lamport_type: Some(key_type),
-        };
+        let requested = OtsUsageRecord::lamport(canonical_value, bit_length, key_type);
 
         if let Some(stored) = self
             .store
@@ -610,6 +662,25 @@ impl KeyStore {
         }
 
         self.store.set(usage_key, requested, transaction_id)?;
+        Ok(())
+    }
+
+    pub fn purge_lamport_signed_value(
+        &self,
+        index: u32,
+        transaction_id: Option<Uuid>,
+    ) -> Result<(), KeyManagerError> {
+        let usage_key = Self::lamport_usage_key(index)?;
+        if self
+            .store
+            .get::<OtsUsageRecord>(&usage_key, transaction_id)?
+            .is_none()
+        {
+            return Err(KeyManagerError::LamportUsageNotFound(index));
+        }
+
+        self.store
+            .set(usage_key, OtsUsageRecord::purged(), transaction_id)?;
         Ok(())
     }
 
@@ -627,24 +698,52 @@ impl KeyStore {
         let (private_key, stored_usage) = self
             .load_lamport_imported_record(public_key, transaction_id)?
             .ok_or(KeyManagerError::LamportPrivateKeyNotFound)?;
-        let requested = OtsUsageRecord {
-            canonical_value: canonical_value.to_vec(),
-            bit_length,
-            lamport_type: Some(public_key.hash_type()),
-        };
+        let requested =
+            OtsUsageRecord::lamport(canonical_value, bit_length, public_key.hash_type());
 
-        if let Some(stored) = stored_usage {
-            return if stored == requested {
-                Ok(())
-            } else {
-                Err(KeyManagerError::LamportImportedKeyAlreadyUsed)
-            };
+        match stored_usage {
+            ImportedLamportUsage::Retained(stored) if stored == requested => return Ok(()),
+            ImportedLamportUsage::Retained(_) | ImportedLamportUsage::Purged => {
+                return Err(KeyManagerError::LamportImportedKeyAlreadyUsed);
+            }
+            ImportedLamportUsage::Unused => {}
         }
 
         let pubk = Self::format_lamport_storage_key(public_key)?;
         let privk = Zeroizing::new(Self::format_used_lamport_storage_value(
             &private_key,
-            &requested,
+            canonical_value,
+            bit_length,
+        ));
+        self.store.set(pubk, &(*privk), transaction_id)?;
+        Ok(())
+    }
+
+    pub fn purge_lamport_imported_signed_value(
+        &self,
+        public_key: &LamportPublicKey,
+        transaction_id: Option<Uuid>,
+    ) -> Result<(), KeyManagerError> {
+        if !public_key.imported() {
+            return Err(KeyManagerError::LamportKeyNotMarkedAsImported);
+        }
+
+        let (private_key, usage) = self
+            .load_lamport_imported_record(public_key, transaction_id)?
+            .ok_or(KeyManagerError::LamportImportedUsageNotFound)?;
+        match usage {
+            ImportedLamportUsage::Unused => {
+                return Err(KeyManagerError::LamportImportedUsageNotFound);
+            }
+            ImportedLamportUsage::Purged => return Ok(()),
+            ImportedLamportUsage::Retained(_) => {}
+        }
+
+        let pubk = Self::format_lamport_storage_key(public_key)?;
+        let privk = Zeroizing::new(format!(
+            "{}:{}:true",
+            Self::LAMPORT,
+            general_purpose::STANDARD.encode(private_key.to_bytes()),
         ));
         self.store.set(pubk, &(*privk), transaction_id)?;
         Ok(())

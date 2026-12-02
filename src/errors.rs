@@ -133,6 +133,9 @@ pub enum KeyManagerError {
     #[error("Winternitz index {0} has already been used")]
     WinternitzIndexAlreadyUsed(u32),
 
+    #[error("Winternitz index {0} has no signed value to purge")]
+    WinternitzUsageNotFound(u32),
+
     #[error("Winternitz index {0} was not issued by this key manager")]
     WinternitzKeyNotIssued(u32),
 
@@ -154,8 +157,14 @@ pub enum KeyManagerError {
     #[error("Lamport index {0} has already been used")]
     LamportIndexAlreadyUsed(u32),
 
+    #[error("Lamport index {0} has no signed value to purge")]
+    LamportUsageNotFound(u32),
+
     #[error("Lamport imported key has already been used")]
     LamportImportedKeyAlreadyUsed,
+
+    #[error("Lamport imported key has no signed value to purge")]
+    LamportImportedUsageNotFound,
 
     #[error("Lamport key is not marked as imported")]
     LamportKeyNotMarkedAsImported,

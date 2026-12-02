@@ -139,7 +139,7 @@ The library provides several compile-time feature flags to customize behavior:
 
 - **`lamport_idx_check`** (enabled by default): Enables index validation checks for Lamport One-Time Signature  keys. This ensures that each lamport key index is only used once, preventing security vulnerabilities from key reuse. It's highly recommended to keep this enabled for production use.
 
-> **OTS replay behavior:** with the default checks enabled, the keystore records the canonical value signed by each one-time key. Retrying the same value is idempotent; attempting to sign a different value with that key is rejected.
+> **OTS replay lifecycle:** with the default checks enabled, the keystore retains the canonical value signed by each one-time key. While retained, retrying the same value is idempotent and signing a different value is rejected. Clients may remove the retained value with `purge_winternitz_signed_value`, `purge_lamport_signed_value`, or `purge_imported_lamport_signed_value`. Purging keeps a durable spent tombstone (and preserves imported Lamport private-key storage), so every later signing attempt is rejected—including the original value and attempts after reopening the keystore. Purging an already-purged key is safe and idempotent. This is a logical database overwrite, not guaranteed secure erasure from underlying storage files, backups, or snapshots.
 
 - **`strict`** (disabled by default): Enables strict validation and additional safety checks throughout the library. When enabled, operations perform extra validation steps that may impact performance but provide stronger guarantees. Useful for development and testing environments.
 

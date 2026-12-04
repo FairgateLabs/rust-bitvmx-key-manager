@@ -1682,13 +1682,15 @@ impl KeyManager {
         Ok(signatures)
     }
 
-    /// Purges the retained signed value for the used Winternitz key at `index`.
+    /// Purges everything stored for the used Winternitz key at `index`.
     ///
-    /// With the `wots_idx_check` feature enabled, the spent marker remains durable, so every
-    /// later signing attempt with this key is rejected, including an attempt to sign the original
-    /// value. Purging an already-purged key succeeds; an index without a usage record returns
-    /// [`KeyManagerError::WinternitzUsageNotFound`]. Without that feature, signing does not create
-    /// usage records, so purge normally returns that error.
+    /// Removes both the retained signed value and the issue-time record. Signing requires the
+    /// issue-time record and indices are never issued twice, so every later signing attempt with
+    /// this key is rejected with [`KeyManagerError::WinternitzKeyNotIssued`], including an attempt
+    /// to sign the original value. Purging an already-purged key succeeds; an issued key that was
+    /// never signed returns [`KeyManagerError::WinternitzUsageNotFound`]. Without the
+    /// `wots_idx_check` feature, signing does not create usage records, so purge normally returns
+    /// that error.
     pub fn purge_winternitz_signed_value(&self, index: u32) -> Result<(), KeyManagerError> {
         let tx_id = self.begin_transaction();
         if let Err(error) = self.keystore.purge_winternitz_signed_value(index, tx_id) {
@@ -1715,8 +1717,9 @@ impl KeyManager {
 
     /// Purges the retained signed value for a used imported Lamport key.
     ///
-    /// With the `lamport_idx_check` feature enabled, imported private key material remains stored,
-    /// but the key stays permanently spent. Purging an already-purged key succeeds; an unused or
+    /// With the `lamport_idx_check` feature enabled, the spent private key is deleted and replaced
+    /// by a small tombstone, so the key stays permanently spent (re-importing it does not re-arm
+    /// it). After purging, [`expand_lamport`](Self::expand_lamport) can no longer rebuild this key. Purging an already-purged key succeeds; an unused or
     /// unknown imported key returns [`KeyManagerError::LamportImportedUsageNotFound`]. A derived
     /// key returns [`KeyManagerError::LamportKeyNotMarkedAsImported`]. Without that feature,
     /// signing does not create usage records, so purge normally returns the usage-not-found error.
@@ -8191,7 +8194,8 @@ mod tests {
 
         {
             let key_manager = test_deterministic_key_manager(config.clone())?;
-            issue_winternitz_at(&key_manager, message.len(), WinternitzType::SHA256, 7)?;
+            let public_key =
+                issue_winternitz_at(&key_manager, message.len(), WinternitzType::SHA256, 7)?;
             assert!(matches!(
                 key_manager.purge_winternitz_signed_value(7),
                 Err(KeyManagerError::WinternitzUsageNotFound(7))
@@ -8220,19 +8224,25 @@ mod tests {
             ));
 
             key_manager.purge_winternitz_signed_value(7)?;
-            let stored: serde_json::Value = key_manager
-                .storage()
-                .get(
-                    StorageKey::from_joined("key_manager/winternitz_usage/7")?,
-                    None,
-                )?
-                .expect("purge keeps a Winternitz spent tombstone");
-            assert_eq!(stored, serde_json::json!({}));
+            // Nothing about the key is left in storage.
+            for key in [
+                "key_manager/winternitz_usage/7",
+                "key_manager/winternitz_key/7",
+            ] {
+                let stored: Option<serde_json::Value> = key_manager
+                    .storage()
+                    .get(StorageKey::from_joined(key)?, None)?;
+                assert!(stored.is_none(), "{key} should be removed by purge");
+            }
             key_manager.purge_winternitz_signed_value(7)?;
             for value in [&message[..], &different_message[..]] {
                 assert!(matches!(
                     key_manager.sign_winternitz_message_by_index(value, WinternitzType::SHA256, 7,),
-                    Err(KeyManagerError::WinternitzIndexAlreadyUsed(7))
+                    Err(KeyManagerError::WinternitzKeyNotIssued(7))
+                ));
+                assert!(matches!(
+                    key_manager.sign_winternitz_message_by_pubkey(value, &public_key),
+                    Err(KeyManagerError::WinternitzKeyNotIssued(7))
                 ));
             }
         }
@@ -8242,12 +8252,54 @@ mod tests {
             key_manager.purge_winternitz_signed_value(7)?;
             assert!(matches!(
                 key_manager.sign_winternitz_message_by_index(&message, WinternitzType::SHA256, 7,),
-                Err(KeyManagerError::WinternitzIndexAlreadyUsed(7))
+                Err(KeyManagerError::WinternitzKeyNotIssued(7))
             ));
+            // A fresh key never reuses a purged index.
+            assert_ne!(
+                key_manager
+                    .next_winternitz(message.len(), WinternitzType::SHA256)?
+                    .derivation_index()?,
+                7
+            );
         }
 
         cleanup_storage(&keystore_path);
         Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "wots_idx_check")]
+    fn test_winternitz_purge_interrupted_after_first_removal_stays_spent(
+    ) -> Result<(), KeyManagerError> {
+        run_test_with_key_manager(|key_manager| {
+            let message = [9u8; 4];
+            let mut different_message = message;
+            different_message[0] ^= 1;
+            let public_key =
+                issue_winternitz_at(&key_manager, message.len(), WinternitzType::SHA256, 3)?;
+            key_manager.sign_winternitz_message_by_pubkey(&message, &public_key)?;
+
+            // Simulate a crash after purge's first removal (no `transactional` feature).
+            key_manager.storage().remove(
+                StorageKey::from_joined("key_manager/winternitz_key/3")?,
+                None,
+            )?;
+            for value in [&message, &different_message] {
+                assert!(matches!(
+                    key_manager.sign_winternitz_message_by_pubkey(value, &public_key),
+                    Err(KeyManagerError::WinternitzKeyNotIssued(3))
+                ));
+            }
+
+            // Retrying the purge finishes the job.
+            key_manager.purge_winternitz_signed_value(3)?;
+            let usage: Option<serde_json::Value> = key_manager.storage().get(
+                StorageKey::from_joined("key_manager/winternitz_usage/3")?,
+                None,
+            )?;
+            assert!(usage.is_none());
+            Ok(())
+        })
     }
 
     #[test]
@@ -8312,7 +8364,7 @@ mod tests {
 
     #[test]
     #[cfg(feature = "lamport_idx_check")]
-    fn test_imported_lamport_signed_value_purge_preserves_key_and_spent_state(
+    fn test_imported_lamport_signed_value_purge_drops_key_and_keeps_spent_state(
     ) -> Result<(), KeyManagerError> {
         let keystore_path = temp_storage();
         let config = database_keystore_config(&keystore_path)?;
@@ -8355,13 +8407,23 @@ mod tests {
             let exported = key_manager.export_keys()?;
             let purged_record =
                 &exported.lamport_imported_raw[0].encoded_private_key_and_spent_flag;
-            assert!(purged_record.ends_with(":true"));
-            assert_eq!(purged_record.split(':').count(), 3);
+            // The spent private key is dropped; only the tombstone is left.
+            assert_eq!(purged_record, "lamport:purged");
             key_manager.purge_imported_lamport_signed_value(&public_key)?;
-            assert!(key_manager
-                .keystore
-                .load_lamport_imported_key(&public_key)?
-                .is_some());
+            assert!(matches!(
+                key_manager.keystore.load_lamport_imported_key(&public_key),
+                Err(KeyManagerError::LamportImportedKeyAlreadyUsed)
+            ));
+            // Re-importing the same private key must not re-arm it.
+            assert_eq!(
+                public_key,
+                key_manager.import_lamport_private_key(
+                    &zeros,
+                    &ones,
+                    message.len(),
+                    LamportType::SHA256
+                )?
+            );
             for value in [&message, &different_message] {
                 assert!(matches!(
                     key_manager.sign_lamport_message_by_pubkey(value, &public_key),
@@ -8373,10 +8435,10 @@ mod tests {
         {
             let key_manager = test_deterministic_key_manager(config)?;
             key_manager.purge_imported_lamport_signed_value(&public_key)?;
-            assert!(key_manager
-                .keystore
-                .load_lamport_imported_key(&public_key)?
-                .is_some());
+            assert!(matches!(
+                key_manager.keystore.load_lamport_imported_key(&public_key),
+                Err(KeyManagerError::LamportImportedKeyAlreadyUsed)
+            ));
             assert!(matches!(
                 key_manager.sign_lamport_message_by_pubkey(&message, &public_key),
                 Err(KeyManagerError::LamportImportedKeyAlreadyUsed)

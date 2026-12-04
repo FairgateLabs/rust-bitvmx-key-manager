@@ -93,6 +93,7 @@ This could be a future improvement to consider after evaluating the current impl
 impl KeyStore {
     const UNKNOWN_TYPE: &str = "unknown"; // Key type string for unknown/unspecified key types
     const LAMPORT: &str = "lamport"; // Value tag inside the stored payload, NOT a storage key
+    const LAMPORT_PURGED: &str = "lamport:purged"; // Imported key spent and purged: no private key
 
     fn key_manager_key<'a>(
         component: &str,
@@ -430,17 +431,28 @@ impl KeyStore {
         index: u32,
         transaction_id: Option<Uuid>,
     ) -> Result<(), KeyManagerError> {
+        // Removing the issue-time record is what keeps the key spent: signing requires it,
+        // and indices are never issued twice. Nothing about the key is left in storage.
         let usage_key = Self::winternitz_usage_key(index)?;
+        let record_key = Self::winternitz_key_record_key(index)?;
         if self
             .store
             .get::<OtsUsageRecord>(&usage_key, transaction_id)?
             .is_none()
         {
-            return Err(KeyManagerError::WinternitzUsageNotFound(index));
+            let issued = self
+                .store
+                .get::<WinternitzKeyRecord>(&record_key, transaction_id)?;
+            return match issued {
+                Some(_) => Err(KeyManagerError::WinternitzUsageNotFound(index)),
+                None => Ok(()), // already purged
+            };
         }
 
-        self.store
-            .set(usage_key, OtsUsageRecord::purged(), transaction_id)?;
+        // Order matters without the `transactional` feature: if only the first removal lands,
+        // the key must still be unusable. Issue record first: a leftover usage record is inert.
+        self.store.remove(record_key, transaction_id)?;
+        self.store.remove(usage_key, transaction_id)?;
         Ok(())
     }
 
@@ -576,6 +588,9 @@ impl KeyStore {
         let Some(privk) = privk else {
             return Ok(None);
         };
+        if privk.as_str() == Self::LAMPORT_PURGED {
+            return Err(KeyManagerError::LamportImportedKeyAlreadyUsed);
+        }
         let parts: Vec<&str> = privk.split(':').collect();
         if !matches!(parts.len(), 3 | 5) || parts[0] != Self::LAMPORT {
             return Err(KeyManagerError::InvalidLamportPrivateKey);
@@ -728,24 +743,24 @@ impl KeyStore {
             return Err(KeyManagerError::LamportKeyNotMarkedAsImported);
         }
 
-        let (private_key, usage) = self
-            .load_lamport_imported_record(public_key, transaction_id)?
-            .ok_or(KeyManagerError::LamportImportedUsageNotFound)?;
+        let usage = match self.load_lamport_imported_record(public_key, transaction_id) {
+            Err(KeyManagerError::LamportImportedKeyAlreadyUsed) => return Ok(()), // already purged
+            other => {
+                other?
+                    .ok_or(KeyManagerError::LamportImportedUsageNotFound)?
+                    .1
+            }
+        };
         match usage {
             ImportedLamportUsage::Unused => {
                 return Err(KeyManagerError::LamportImportedUsageNotFound);
             }
-            ImportedLamportUsage::Purged => return Ok(()),
-            ImportedLamportUsage::Retained(_) => {}
+            ImportedLamportUsage::Purged | ImportedLamportUsage::Retained(_) => {}
         }
 
+        // The spent private key is dropped; the tombstone keeps re-import from re-arming it.
         let pubk = Self::format_lamport_storage_key(public_key)?;
-        let privk = Zeroizing::new(format!(
-            "{}:{}:true",
-            Self::LAMPORT,
-            general_purpose::STANDARD.encode(private_key.to_bytes()),
-        ));
-        self.store.set(pubk, &(*privk), transaction_id)?;
+        self.store.set(pubk, Self::LAMPORT_PURGED, transaction_id)?;
         Ok(())
     }
 }

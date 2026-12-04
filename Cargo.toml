@@ -53,6 +53,7 @@ redact = { version = "0.1", features = ["serde", "zeroize"] }
 uuid = { version = "1.24.0", features = ["v4"] }
 
 [dev-dependencies]
+rocksdb = "0.24.0"
 criterion = "0.8.2"
 rand = "0.10.2"
 bincode = { version = "2.0.1", features = ["serde"] }

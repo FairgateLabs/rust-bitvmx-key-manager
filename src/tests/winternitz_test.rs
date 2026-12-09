@@ -6,13 +6,144 @@ mod winternitz_tests {
         verifier::SignatureVerifier,
         winternitz::{
             checksum_length, message_digits_length, to_checksummed_message, Winternitz,
-            WinternitzSignature, WinternitzType, W,
+            WinternitzPublicKey, WinternitzSignature, WinternitzType, W,
         },
     };
     use bitcoin::key::rand::RngCore;
+    use serde_json::{json, Value};
 
     fn create_master_secret() -> Vec<u8> {
         b"test_master_secret_key_32_bytes".to_vec()
+    }
+
+    fn public_key(
+        message_size_in_bytes: usize,
+        key_type: WinternitzType,
+    ) -> Result<WinternitzPublicKey, WinternitzError> {
+        let message_digits = message_digits_length(message_size_in_bytes);
+        Winternitz::new().generate_public_key(
+            &create_master_secret(),
+            key_type,
+            message_digits,
+            checksum_length(message_digits),
+            0,
+        )
+    }
+
+    fn received_key(
+        key: &WinternitzPublicKey,
+        edit: impl FnOnce(&mut Value),
+    ) -> WinternitzPublicKey {
+        let mut value = serde_json::to_value(key).unwrap();
+        edit(&mut value);
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn test_validate_accepts_generated_keys() -> Result<(), WinternitzError> {
+        for key_type in [WinternitzType::HASH160, WinternitzType::SHA256] {
+            for message_size_in_bytes in [1, 4, 20, 32] {
+                let key = public_key(message_size_in_bytes, key_type)?;
+
+                key.validate()?;
+                key.validate_for(message_size_in_bytes, key_type)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_validate_rejects_a_key_with_an_extra_hash() -> Result<(), WinternitzError> {
+        let key = public_key(32, WinternitzType::HASH160)?;
+        let add_hash = |value: &mut Value| {
+            let hashes = value["hashes"].as_array_mut().unwrap();
+            hashes.push(hashes[0].clone());
+        };
+
+        // 64 message digits need 4 checksum digits: 68 hashes, not 69
+        let extra_hash = received_key(&key, add_hash);
+        assert!(matches!(
+            extra_hash.validate(),
+            Err(WinternitzError::HashCountMismatch(69, 68))
+        ));
+
+        // Declaring a 5-digit checksum to match the extra hash is rejected too
+        let extra_checksum_digit = received_key(&key, |value| {
+            add_hash(value);
+            value["extra_data"]["checksum_size"] = json!(5);
+        });
+        assert!(matches!(
+            extra_checksum_digit.validate_for(32, WinternitzType::HASH160),
+            Err(WinternitzError::ChecksumSizeMismatch(5, 4))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_validate_rejects_a_key_with_missing_hashes() -> Result<(), WinternitzError> {
+        let key = public_key(32, WinternitzType::HASH160)?;
+
+        let short = received_key(&key, |value| {
+            value["hashes"].as_array_mut().unwrap().truncate(10);
+        });
+
+        assert!(matches!(
+            short.validate(),
+            Err(WinternitzError::HashCountMismatch(10, 68))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_validate_rejects_a_hash_of_the_wrong_size() -> Result<(), WinternitzError> {
+        let key = public_key(32, WinternitzType::HASH160)?;
+
+        let short_hash = received_key(&key, |value| {
+            value["hashes"][3]["hash"].as_array_mut().unwrap().pop();
+        });
+
+        assert!(matches!(
+            short_hash.validate(),
+            Err(WinternitzError::HashSizeMissmatch(19, _))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_validate_rejects_invalid_or_missing_message_sizes() -> Result<(), WinternitzError> {
+        let key = public_key(32, WinternitzType::HASH160)?;
+
+        for message_size in [0, 65, usize::MAX, usize::MAX - 1] {
+            let invalid = received_key(&key, |value| {
+                value["extra_data"]["message_size"] = json!(message_size);
+            });
+            assert!(matches!(
+                invalid.validate(),
+                Err(WinternitzError::InvalidMessageSize(size)) if size == message_size
+            ));
+        }
+
+        let no_extra_data = received_key(&key, |value| value["extra_data"] = Value::Null);
+        assert!(matches!(
+            no_extra_data.validate(),
+            Err(WinternitzError::ExtraDataMissing(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_validate_for_rejects_another_size_or_type() -> Result<(), WinternitzError> {
+        let key = public_key(32, WinternitzType::HASH160)?;
+
+        assert!(matches!(
+            key.validate_for(31, WinternitzType::HASH160),
+            Err(WinternitzError::MessageSizeMismatch(64, 62))
+        ));
+        assert!(matches!(
+            key.validate_for(32, WinternitzType::SHA256),
+            Err(WinternitzError::KeyTypeMismatch(_, _))
+        ));
+        Ok(())
     }
 
     #[test]

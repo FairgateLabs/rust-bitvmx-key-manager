@@ -188,7 +188,8 @@ impl WinternitzSignature {
         }
 
         for digit in checksummed_digits.iter() {
-            signature.push_digit(*digit);
+            // Read digits above W as W, like the on-chain check (OP_MIN)
+            signature.push_digit((*digit).min(W as u8));
         }
 
         Ok(signature)

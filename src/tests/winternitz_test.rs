@@ -6,7 +6,7 @@ mod winternitz_tests {
         verifier::SignatureVerifier,
         winternitz::{
             checksum_length, message_digits_length, to_checksummed_message, Winternitz,
-            WinternitzSignature, WinternitzType,
+            WinternitzSignature, WinternitzType, W,
         },
     };
     use bitcoin::key::rand::RngCore;
@@ -341,6 +341,62 @@ mod winternitz_tests {
             result,
             Err(WinternitzError::NotEnoughDigits(2, 10))
         ));
+    }
+
+    #[test]
+    fn test_digits_above_maximum_are_read_as_maximum() -> Result<(), WinternitzError> {
+        let winternitz = Winternitz::new();
+        let master_secret = create_master_secret();
+        let key_type = WinternitzType::HASH160;
+        // `W` as the high digit (0xF3), as the low digit (0x3F) and next to another (0xAF)
+        let message = [0xF3, 0x3F, 0xAF, 0x00];
+        let message_digits = message_digits_length(message.len());
+        let checksum_size = checksum_length(message_digits);
+
+        let private_key = winternitz.generate_private_key(
+            &master_secret,
+            key_type,
+            message_digits,
+            checksum_size,
+            0,
+        )?;
+        let public_key = winternitz.generate_public_key(
+            &master_secret,
+            key_type,
+            message_digits,
+            checksum_size,
+            0,
+        )?;
+        let signature = winternitz.sign_message(
+            message_digits,
+            &to_checksummed_message(&message),
+            &private_key,
+        );
+
+        // On chain, a digit of W verifies with any hint at or above W
+        for hint in [W as u8 + 1, u8::MAX] {
+            let digits: Vec<u8> = signature
+                .checksummed_message_digits()
+                .iter()
+                .map(|digit| if *digit == W as u8 { hint } else { *digit })
+                .collect();
+            let received = WinternitzSignature::from_hashes_and_digits(
+                &signature.to_bytes(),
+                &digits,
+                message_digits,
+                key_type,
+            )?;
+
+            assert_eq!(received.message_bytes(), message);
+            assert_eq!(received, signature);
+            assert!(winternitz.verify_signature(
+                &received.checksummed_message_digits(),
+                &received,
+                &public_key
+            )?);
+        }
+
+        Ok(())
     }
 
     #[test]

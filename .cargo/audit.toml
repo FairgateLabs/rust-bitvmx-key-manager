@@ -14,4 +14,14 @@ ignore = [
     # elliptic-curve 0.14 / crypto-bigint 0.7 line.
     # https://rustsec.org/advisories/RUSTSEC-2026-0387
     "RUSTSEC-2026-0387",
+    # RUSTSEC-2026-0620 (curve25519-dalek AVX-512 scalar multiplication bug).
+    # Fix is in curve25519-dalek >=5.1.0, a semver-incompatible release. The
+    # affected 4.1.3 is pulled in via x25519-dalek 2 -> age 0.12, used by
+    # `bitvmx-settings` and `rust-bitvmx-storage-backend`. In 4.1.3 the AVX-512
+    # backend is only enabled on nightly compilers (we build on stable), and the
+    # x-only multiplication used by x25519-dalek is unaffected.
+    # Remove once both crates move to age >=0.13 (curve25519-dalek 5) and the
+    # lockfile resolves curve25519-dalek >=5.1.0.
+    # https://rustsec.org/advisories/RUSTSEC-2026-0620
+    "RUSTSEC-2026-0620",
 ]

@@ -249,6 +249,21 @@ pub enum WinternitzError {
 
     #[error("Signature has {0} digits but the message alone needs {1}")]
     NotEnoughDigits(usize, usize),
+
+    #[error("Message size of {0} digits is not a positive whole number of bytes")]
+    InvalidMessageSize(usize),
+
+    #[error("Message size of {0} digits does not match the expected {1} digits")]
+    MessageSizeMismatch(usize, usize),
+
+    #[error("Checksum size of {0} digits does not match the {1} digits the message size needs")]
+    ChecksumSizeMismatch(usize, usize),
+
+    #[error("Public key has {0} hashes but its message and checksum need {1}")]
+    HashCountMismatch(usize, usize),
+
+    #[error("Winternitz type {0} does not match the expected type {1}")]
+    KeyTypeMismatch(String, String),
 }
 
 #[derive(Error, Debug)]

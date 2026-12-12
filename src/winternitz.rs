@@ -188,7 +188,8 @@ impl WinternitzSignature {
         }
 
         for digit in checksummed_digits.iter() {
-            signature.push_digit(*digit);
+            // Read digits above W as W, like the on-chain check (OP_MIN)
+            signature.push_digit((*digit).min(W as u8));
         }
 
         Ok(signature)
@@ -426,6 +427,70 @@ impl WinternitzPublicKey {
 
     pub fn bits_per_digit(&self) -> u32 {
         NBITS as u32
+    }
+
+    /// Checks that the key's hashes match the message size it declares.
+    pub fn validate(&self) -> Result<(), WinternitzError> {
+        let message_size = self.message_size()?;
+        // A positive whole number of bytes, small enough for its checksum to be computed
+        if message_size == 0
+            || !message_size.is_multiple_of(8 / NBITS)
+            || message_size.checked_mul(W).is_none()
+        {
+            return Err(WinternitzError::InvalidMessageSize(message_size));
+        }
+
+        let expected_checksum_size = checksum_length(message_size);
+        let checksum_size = self.checksum_size()?;
+        if checksum_size != expected_checksum_size {
+            return Err(WinternitzError::ChecksumSizeMismatch(
+                checksum_size,
+                expected_checksum_size,
+            ));
+        }
+
+        let expected_hashes = message_size + expected_checksum_size;
+        if self.hashes.len() != expected_hashes {
+            return Err(WinternitzError::HashCountMismatch(
+                self.hashes.len(),
+                expected_hashes,
+            ));
+        }
+
+        let hash_size = self.hash_type.hash_size();
+        if let Some(hash) = self.hashes.iter().find(|hash| hash.len() != hash_size) {
+            return Err(WinternitzError::HashSizeMissmatch(
+                hash.len(),
+                self.hash_type.to_string(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Like [`WinternitzPublicKey::validate`], and checks the message size and hash type too.
+    pub fn validate_for(
+        &self,
+        message_size_in_bytes: usize,
+        key_type: WinternitzType,
+    ) -> Result<(), WinternitzError> {
+        if self.hash_type != key_type {
+            return Err(WinternitzError::KeyTypeMismatch(
+                self.hash_type.to_string(),
+                key_type.to_string(),
+            ));
+        }
+
+        let expected_message_size = message_digits_length(message_size_in_bytes);
+        let message_size = self.message_size()?;
+        if message_size != expected_message_size {
+            return Err(WinternitzError::MessageSizeMismatch(
+                message_size,
+                expected_message_size,
+            ));
+        }
+
+        self.validate()
     }
 }
 
